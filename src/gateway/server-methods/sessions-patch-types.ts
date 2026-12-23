@@ -46,6 +46,7 @@ export type MutationOutcome =
       accessChanged: boolean;
       entry: SessionEntry;
       archiveUndoToken?: string;
+      modelSelectionSessionOnly?: boolean;
     }
   | { ok: false; error: ErrorShape; archivedLabelConflict?: { label: string; keys: string[] } };
 

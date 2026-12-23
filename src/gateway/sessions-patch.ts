@@ -102,6 +102,7 @@ import {
   applySessionPatchLifecycleFlags,
   preservesSessionRecency,
 } from "./sessions-patch-lifecycle-flags.js";
+import { sessionPatchSuccess, type SessionPatchProjectionResult } from "./sessions-patch-result.js";
 import { applySessionsPatchSubagentPolicy } from "./sessions-patch-subagent-policy.js";
 import { resolveSessionPatchThinkingProfile } from "./sessions-patch-thinking.js";
 
@@ -124,10 +125,6 @@ type SessionPatchProjectionParams = {
   operatorAuthority?: AdmittedRunOperatorAuthority;
   preparedModelSelection?: ModelRef;
 };
-
-type SessionPatchProjectionResult =
-  | { ok: true; entry: SessionEntry; validateModelSelection?: () => ErrorShape | undefined }
-  | { ok: false; error: ErrorShape };
 
 type SessionPatchPreparation =
   | { kind: "complete"; result: SessionPatchProjectionResult }
@@ -767,5 +764,5 @@ function* projectSessionPatchSteps(
       return { ok: false, error };
     }
   }
-  return { ok: true, entry: next, ...(validateModelSelection ? { validateModelSelection } : {}) };
+  return sessionPatchSuccess({ storeKey, entry: next, patch, acpMeta, validateModelSelection });
 }

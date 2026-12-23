@@ -25,6 +25,7 @@ export async function publishSessionPatchEffects(params: {
     accessChanged: boolean;
     entry: SessionEntry;
     assertCurrent: () => void;
+    modelSelectionSessionOnly?: boolean;
     target: {
       canonicalKey: string;
       fullPatch: SessionsPatchParams;
@@ -37,7 +38,13 @@ export async function publishSessionPatchEffects(params: {
   }>;
 }): Promise<boolean> {
   const archivedSessionKeys = new Set<string>();
-  for (const { target, entry, accessChanged, assertCurrent } of params.targets) {
+  for (const {
+    target,
+    entry,
+    accessChanged,
+    assertCurrent,
+    modelSelectionSessionOnly,
+  } of params.targets) {
     triggerSessionPatchHook({
       cfg: params.cfg,
       sessionEntry: entry,
@@ -51,6 +58,7 @@ export async function publishSessionPatchEffects(params: {
       patch: target.fullPatch,
       sessionKey: target.canonicalKey,
       targetAgentId: target.targetAgentId,
+      modelSelectionSessionOnly,
     });
     emitSessionsChanged(
       params.context,

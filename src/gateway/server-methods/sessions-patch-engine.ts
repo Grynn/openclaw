@@ -641,7 +641,10 @@ export async function executeSessionPatchMutations(params: ExecuteSessionPatchMu
                           );
                         }
                       }
-                      projectedOutcomes.push(replacement.outcome);
+                      projectedOutcomes.push({
+                        ...replacement.outcome,
+                        modelSelectionSessionOnly: projected.modelSelectionSessionOnly,
+                      });
                     } catch (error) {
                       projectedOutcomes.push({
                         ok: false,
@@ -686,9 +689,8 @@ export async function executeSessionPatchMutations(params: ExecuteSessionPatchMu
                 if (result.kind !== "complete") {
                   throw new Error("Session patch catalog preparation did not complete");
                 }
-                const groupOutcomes = result.outcomes;
                 for (const [groupIndex, target] of group.entries()) {
-                  const outcome = groupOutcomes[groupIndex]!;
+                  const outcome = result.outcomes[groupIndex]!;
                   outcomes[target.index] = outcome;
                   if (outcome.ok) {
                     recordSessionStatusModelPatchOutcome(outcome.applied);
@@ -762,6 +764,7 @@ export async function executeSessionPatchMutations(params: ExecuteSessionPatchMu
               target,
               entry: outcome.entry,
               accessChanged: outcome.accessChanged,
+              modelSelectionSessionOnly: outcome.modelSelectionSessionOnly,
               assertCurrent: () =>
                 assertSessionPatchCommitAllowed({
                   personalModelSelection,

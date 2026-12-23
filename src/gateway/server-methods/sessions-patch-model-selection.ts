@@ -45,7 +45,10 @@ import { resolveCollapsedSessionAuthPinSource } from "../../config/sessions/auth
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import type { SessionTarget } from "../../sessions/session-controller.target.js";
-import { isSessionStatusModelPatchOrigin } from "../session-model-patch-origin.js";
+import {
+  isAgentSessionModelPatchOrigin,
+  isSessionStatusModelPatchOrigin,
+} from "../session-model-patch-origin.js";
 import { SessionMutationAuthorizationChangedError } from "../session-sharing.js";
 import { resolvePatchedSessionModelRef } from "../session-utils-model-selection.js";
 import type { SessionWorkerPlacementContext } from "../worker-environments/session-placement-lifecycle.js";
@@ -83,9 +86,12 @@ export function persistSessionPatchModelSelection(params: {
   patch: SessionsPatchParams;
   sessionKey: string;
   targetAgentId: string;
+  modelSelectionSessionOnly?: boolean;
 }): void {
   if (
     isSessionStatusModelPatchOrigin() ||
+    isAgentSessionModelPatchOrigin() ||
+    params.modelSelectionSessionOnly ||
     typeof params.patch.model !== "string" ||
     params.patch.sandboxMode !== undefined ||
     params.patch.nativeRuntimeConsent !== undefined ||

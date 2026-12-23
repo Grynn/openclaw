@@ -223,6 +223,8 @@ How far a model change reaches when you do not say. By default, changing the mod
 
 The `/model` flags `-s`/`--session`, `-a`/`--agent`, and `-g`/`--global` override this setting. Agent and global changes need owner or administrator access. The Telegram model picker and the local TUI always change only the session.
 
+This setting does not apply when an agent tool picks the model, or when the session is a delegated subagent or an ACP session that a parent session owns. Those changes affect only that session.
+
 Agent and global changes also affect sessions and cron jobs that inherit the default, from their next run. Use `/model default -s` to return a session to the default.
 
 See [Model selection in chat](/concepts/models#model-in-chat) for persistence,
