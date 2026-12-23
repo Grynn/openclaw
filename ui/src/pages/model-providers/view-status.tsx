@@ -4,6 +4,7 @@ import { providerUsageAttention } from "../../components/solid/provider-usage.ts
 import { DocsLink, SettingsStatus } from "../../components/solid/settings-ui.tsx";
 import { registerSettingsEnglish } from "../../i18n/locales/en-settings.ts";
 import { hasRoutineOAuthExpiry, isOAuthRefreshPending } from "../../lib/model-auth.ts";
+import { formatModelRuntimeLabel } from "../../lib/model-runtime-label.ts";
 import { registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
 import type { ModelProviderRowMessage } from "./config-mutation.ts";
 import type { ModelProviderAuthKind, ModelProviderCard } from "./data.ts";
@@ -144,6 +145,26 @@ export function providerSignInRejected(card: ModelProviderCard): boolean {
   );
 }
 
+export function canProbeProvider(card: ModelProviderCard): boolean {
+  return (
+    isProviderUsable(card) &&
+    (card.availableAgentRuntimeIds.length === 0 ||
+      card.configApiKeys.length > 0 ||
+      Boolean(card.apiKey) ||
+      card.profiles.length > 0)
+  );
+}
+
+export function runtimeManagedCredentialParts(card: ModelProviderCard): string[] {
+  if (card.availableAgentRuntimeIds.length === 0) {
+    return [];
+  }
+  const runtime = card.availableAgentRuntimeIds
+    .map((id) => formatModelRuntimeLabel(card.id, id, t)?.label ?? id)
+    .join(", ");
+  return [t("modelProviders.credentials.runtimeManaged", { runtime })];
+}
+
 export function needsAuthAttention(card: ModelProviderCard): boolean {
   if (card.auth?.kind === "missing") {
     return true;
@@ -159,12 +180,16 @@ export function providerStatusCoversAccount(card: ModelProviderCard): boolean {
     card.profiles.length === 1 &&
     !card.apiKey &&
     card.configApiKeys.length === 0 &&
-    (card.catalogStatus === "auth-rejected" || needsAuthAttention(card))
+    (card.catalogStatus === "auth-rejected" ||
+      (card.availableAgentRuntimeIds.length === 0 && needsAuthAttention(card)))
   );
 }
 
 export function hasVerifiedProvider(card: ModelProviderCard): boolean {
-  return card.catalogStatus === "ready" && !needsAuthAttention(card);
+  return (
+    card.catalogStatus === "ready" &&
+    (card.availableAgentRuntimeIds.length > 0 || !needsAuthAttention(card))
+  );
 }
 
 export function hasSeparateAccountLimits(card: ModelProviderCard): boolean {
@@ -195,7 +220,7 @@ export function renderProviderStatus(card: ModelProviderCard, result?: ModelsPro
   if (card.catalogStatus === "auth-rejected") {
     return <SettingsStatus kind="danger" label={t("modelProviders.status.denied")} />;
   }
-  if (needsAuthAttention(card)) {
+  if (card.availableAgentRuntimeIds.length === 0 && needsAuthAttention(card)) {
     return renderAuthStatus(card.auth);
   }
   if (card.catalogStatus === "unavailable") {

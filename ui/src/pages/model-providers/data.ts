@@ -93,6 +93,7 @@ export type ModelProviderCard = ProviderPresentation & {
   modelCount: number;
   availableModelCount: number;
   unknownModelCount: number;
+  availableAgentRuntimeIds: string[];
   catalogStatus?: ModelCatalogProviderOutcome["status"];
   checkingModels?: boolean;
   usage?: ProviderUsageSnapshot;
@@ -155,6 +156,7 @@ function ensureDraft(drafts: CardDraft[], id: string, displayName: string): Card
       modelCount: 0,
       availableModelCount: 0,
       unknownModelCount: 0,
+      availableAgentRuntimeIds: [],
     },
     hasModelAuth: false,
   };
@@ -276,6 +278,12 @@ export function buildModelProviderCards(input: ModelProviderCardsInput): ModelPr
     draft.card.modelCount += 1;
     if (entry.available === true) {
       draft.card.availableModelCount += 1;
+      const runtimeId = entry.agentRuntime?.id;
+      if (runtimeId && !["openclaw", "auto", "default"].includes(runtimeId)) {
+        if (!draft.card.availableAgentRuntimeIds.includes(runtimeId)) {
+          draft.card.availableAgentRuntimeIds.push(runtimeId);
+        }
+      }
     } else if (entry.available === undefined) {
       draft.card.unknownModelCount += 1;
     }

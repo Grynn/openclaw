@@ -24,6 +24,7 @@ export function card(overrides: Partial<ModelProviderCard> = {}): ModelProviderC
     modelCount: 1,
     availableModelCount: 1,
     unknownModelCount: 0,
+    availableAgentRuntimeIds: [],
     apiKey: { source: "env", envVar: "OPENAI_API_KEY" },
     ...overrides,
   };
