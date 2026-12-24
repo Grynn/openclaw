@@ -3,7 +3,14 @@ import { racePromiseWithAbortSignal } from "../infra/abort-signal.js";
 import { logWarn } from "../logger.js";
 import { settlesWithin } from "../shared/settle-within.js";
 import {
+  isMcpRequestTimeoutError,
+  isMcpServiceAvailabilityError,
+  McpInvalidReplyError,
+  type McpDiscoveryPhase,
+} from "./mcp-error.js";
+import {
   McpSseSessionExpiredError,
+  OpenClawMcpHttpTransport,
   OpenClawSSEClientTransport,
   OpenClawStreamableHTTPClientTransport,
 } from "./mcp-http-transport.js";
@@ -18,7 +25,44 @@ type LifecycleSession = {
   onCleanupError?: (error: unknown) => void;
 };
 
-class McpClientConnectTimeoutError extends Error {}
+class McpClientConnectTimeoutError extends Error {
+  readonly code = "MCP_CONNECT_TIMEOUT";
+}
+
+export function keepInvalidMcpReply(
+  transport: Transport,
+  phase: McpDiscoveryPhase,
+  error: unknown,
+  probeError?: unknown,
+): unknown {
+  if (
+    !(transport instanceof OpenClawMcpHttpTransport) ||
+    !isMcpServiceAvailabilityError(error, "streamable-http")
+  ) {
+    return error;
+  }
+  const probeFault = probeError && !isMcpServiceAvailabilityError(probeError, "streamable-http");
+  const reply = transport.invalidReply ?? (probeFault ? "an unusable reply" : undefined);
+  return reply ? new McpInvalidReplyError(reply, phase, error) : error;
+}
+
+export async function listMcpToolsKeepingInvalidReply<T>(
+  transport: Transport,
+  list: () => Promise<T>,
+): Promise<T> {
+  if (transport instanceof OpenClawMcpHttpTransport) {
+    transport.invalidReply = undefined;
+  }
+  try {
+    return await list();
+  } catch (error) {
+    throw keepInvalidMcpReply(transport, "tools/list", error);
+  } finally {
+    if (transport instanceof OpenClawMcpHttpTransport) {
+      transport.discoveryRequestIds = undefined;
+    }
+  }
+}
 
 export function isMcpHttpSessionExpired(
   session: Pick<LifecycleSession, "transport" | "transportType">,
@@ -75,7 +119,6 @@ export async function connectMcpClient(params: {
       () => (signal.reason instanceof Error ? signal.reason : new Error("MCP startup aborted")),
     );
   } catch (error) {
-    const { isMcpRequestTimeoutError } = await import("./mcp-error.js");
     if (deadline.aborted || isMcpRequestTimeoutError(error)) {
       await disposeMcpClient(
         {
@@ -116,19 +159,23 @@ export async function ensureMcpSessionConnected(
   if (session.connected) {
     return;
   }
+  if (session.transport instanceof OpenClawMcpHttpTransport) {
+    session.transport.discoveryRequestIds ??= new Set();
+  }
   session.connectPromise ??= connectMcpClient({
     client: session.client,
     transport: session.transport,
     timeoutMs: connectionTimeoutMs,
   })
     .catch((error: unknown) => {
-      if (error instanceof McpClientConnectTimeoutError) {
-        throw new Error(
-          `MCP server "${session.serverName}" timed out: did not complete initialize within ${connectionTimeoutMs / 1_000}s`,
-          { cause: error },
-        );
-      }
-      throw error;
+      const failure =
+        error instanceof McpClientConnectTimeoutError
+          ? new Error(
+              `MCP server "${session.serverName}" timed out: did not complete initialize within ${connectionTimeoutMs / 1_000}s`,
+              { cause: error },
+            )
+          : error;
+      throw keepInvalidMcpReply(session.transport, "initialize", failure);
     })
     .then(() => {
       session.connected = true;

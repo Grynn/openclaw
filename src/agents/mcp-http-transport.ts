@@ -13,9 +13,13 @@ import {
   type Transport,
   type JSONRPCMessage,
   isInitializeRequest,
+  isJSONRPCErrorResponse,
+  isJSONRPCRequest,
+  isJSONRPCResultResponse,
 } from "@modelcontextprotocol/client";
 import { isSensitiveUrlQueryParamName } from "@openclaw/net-policy/redact-sensitive-url";
 import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
+import { z } from "zod";
 import { sleepWithAbort } from "../infra/backoff.js";
 import { materializeErrorStack } from "../infra/error-graph-internal.js";
 import { runInDetachedGuardedFetchContext } from "../infra/net/fetch-request-authority.js";
@@ -26,6 +30,7 @@ import {
 import { parseRetryAfterHeaderSeconds } from "../infra/retry-after.js";
 import { isSecretValueRegisteredForRedaction } from "../logging/secret-redaction-registry.js";
 import { monotonicDeadlineAfter } from "../shared/monotonic-time.js";
+import { isMcpServiceAvailabilityError, type McpInvalidReply } from "./mcp-error.js";
 import { recordMcpInitializeRetryDeadline } from "./mcp-startup-backoff.js";
 
 const STREAM_RETRY_EXHAUSTED_RE = /^Maximum reconnection attempts \(\d+\) exceeded\.$/;
@@ -351,12 +356,14 @@ export function createMcpHttpErrorRedactor(url: URL, headers?: HeadersInit) {
   };
 }
 
-abstract class OpenClawMcpHttpTransport implements Transport {
+export abstract class OpenClawMcpHttpTransport implements Transport {
   constructor(private readonly redactErrorMessage: (message: string) => string) {}
 
   onclose?: () => void;
   onerror?: (error: Error) => void;
   onmessage?: (message: JSONRPCMessage) => void;
+  invalidReply?: McpInvalidReply;
+  discoveryRequestIds?: Set<string>;
   protected closed = false;
   private closeEmitted = false;
 
@@ -365,6 +372,7 @@ abstract class OpenClawMcpHttpTransport implements Transport {
       return;
     }
     this.closeEmitted = true;
+    this.discoveryRequestIds = undefined;
     this.onclose?.();
   }
 
@@ -374,12 +382,24 @@ abstract class OpenClawMcpHttpTransport implements Transport {
     }
   }
 
+  protected trackRequest(message: JSONRPCMessage): void {
+    if (isJSONRPCRequest(message)) {
+      this.discoveryRequestIds?.add(String(message.id));
+    }
+  }
+
   protected abstract readonly transport: Transport & { setProtocolVersion(version: string): void };
   protected abstract onTransportError(error: Error): void;
 
   async start(): Promise<void> {
     // oxlint-disable-next-line unicorn/prefer-add-event-listener
-    this.transport.onmessage = (message) =>
+    this.transport.onmessage = (message) => {
+      if (
+        (isJSONRPCResultResponse(message) || isJSONRPCErrorResponse(message)) &&
+        this.discoveryRequestIds?.delete(String(message.id)) === false
+      ) {
+        this.invalidReply = "a reply with an unknown request id";
+      }
       this.onmessage?.(
         "error" in message
           ? {
@@ -388,10 +408,16 @@ abstract class OpenClawMcpHttpTransport implements Transport {
             }
           : message,
       );
+    };
     // oxlint-disable-next-line unicorn/prefer-add-event-listener
     this.transport.onclose = () => this.emitClose();
     // oxlint-disable-next-line unicorn/prefer-add-event-listener
-    this.transport.onerror = (error) => this.onTransportError(error);
+    this.transport.onerror = (error) => {
+      if (error instanceof SyntaxError || error instanceof z.ZodError) {
+        this.invalidReply = "a malformed JSON-RPC message";
+      }
+      this.onTransportError(error);
+    };
     await this.transport.start();
   }
 
@@ -414,6 +440,7 @@ abstract class OpenClawMcpHttpTransport implements Transport {
 export class OpenClawSSEClientTransport extends OpenClawMcpHttpTransport {
   protected readonly transport: SSEClientTransport;
   private announcedEndpoint?: string;
+  private eventStreamFailure?: unknown;
   private sessionReplacedError?: McpSseSessionExpiredError;
 
   constructor(
@@ -436,14 +463,26 @@ export class OpenClawSSEClientTransport extends OpenClawMcpHttpTransport {
           const text = await response.text().catch(() => null);
           throw new McpSseSessionExpiredError(`Error POSTing to endpoint (HTTP 404): ${text}`);
         }
+        if (init?.method === "POST" && response.status >= 400 && !options?.authProvider) {
+          const text = await response.text().catch(() => null);
+          throw new SdkHttpError(
+            SdkErrorCode.ClientHttpNotImplemented,
+            `Error POSTing to endpoint (HTTP ${response.status}): ${text}`,
+            { status: response.status, statusText: response.statusText, text },
+          );
+        }
         return response;
       },
       eventSourceInit: {
         ...eventSourceInit,
         fetch: async (eventUrl, init) => {
-          const raw = configuredEventSourceFetch
-            ? await configuredEventSourceFetch(eventUrl, init)
-            : await baseFetch(eventUrl, init);
+          let raw: EventSourceResponse;
+          try {
+            raw = await (configuredEventSourceFetch ?? baseFetch)(eventUrl, init);
+          } catch (error) {
+            this.eventStreamFailure = error;
+            throw error;
+          }
           return limitMcpEventSourceResponse(raw, (data) =>
             this.handleAnnouncedEndpoint(data, url),
           );
@@ -482,6 +521,12 @@ export class OpenClawSSEClientTransport extends OpenClawMcpHttpTransport {
   }
 
   protected onTransportError(error: Error): void {
+    if (error instanceof SseError && error.code === undefined) {
+      if (isMcpServiceAvailabilityError(this.eventStreamFailure, "sse")) {
+        error.cause = this.eventStreamFailure;
+      }
+      this.eventStreamFailure = undefined;
+    }
     this.emitError(error);
     if (
       isMcpSseEventTooLargeError(error) ||
@@ -499,6 +544,7 @@ export class OpenClawSSEClientTransport extends OpenClawMcpHttpTransport {
     if (this.closed) {
       throw new Error("MCP SSE transport is closed");
     }
+    this.trackRequest(message);
     await this.transport.send(message);
   }
 }
@@ -624,6 +670,7 @@ export class OpenClawStreamableHTTPClientTransport extends OpenClawMcpHttpTransp
   }
 
   async send(message: JSONRPCMessage, options?: Parameters<Transport["send"]>[1]): Promise<void> {
+    this.trackRequest(message);
     if (
       this.modernClientCapabilities &&
       "method" in message &&
