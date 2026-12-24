@@ -1,6 +1,7 @@
 import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { selectUnplacedBackgroundResults } from "../../../packages/agent-core/src/harness/session/background-result-placement.js";
 import { isTranscriptArtifactProvider } from "../../../packages/agent-core/src/harness/session/transcript-model.js";
 import type { SessionEntry as TranscriptEntry } from "../../agents/sessions/session-manager-types.js";
 import type { CliSessionBinding, CliSessionReseedReceipt } from "./cli-session-binding.types.js";
@@ -85,7 +86,12 @@ export function resolveCliTranscriptEndCheckpoint(
   binding: CliSessionBinding,
 ): string | undefined {
   const last = entries.findLast((entry) => entry.type === "message");
-  return last && readCliTranscriptCheckpointId(last, binding.sessionId);
+  const turnStart = entries.findIndex(
+    (entry) => entry.id === binding.transcriptCursor?.userEntryId,
+  );
+  return last && selectUnplacedBackgroundResults(entries.slice(turnStart + 1)).length === 0
+    ? readCliTranscriptCheckpointId(last, binding.sessionId)
+    : undefined;
 }
 
 export function resolveCliTranscriptResumeStart(params: {

@@ -210,7 +210,7 @@ Claude Code can drive Chrome through the [Claude in Chrome extension](https://co
 
 ## Sessions
 
-**Resume.** After a restart, `claude-cli` resumes from the stored session id when its project transcript exists. A missing transcript starts fresh (`reason=transcript-missing`). Stopping or timing out a turn keeps the session. A resumed session also receives recent messages it missed, such as cron results.
+**Resume.** After a restart, `claude-cli` resumes from the stored session id when its project transcript exists. A missing transcript starts fresh (`reason=transcript-missing`). Stopping or timing out a turn keeps the session. A resumed session also receives up to eight recent messages it missed, such as cron results, including those posted while it was working. If it missed more, it is told how many were left out.
 
 **Reset.** Automatic reset is disabled by default. `/reset` and daily or idle `session.reset` policies start a new CLI session. So does a changed auth profile id, static API key, static token, or OAuth account identity, but not token rotation. Changed MCP tool names also do, logged as `cli session reset: provider=<backend> reason=prompt-tools`.
 

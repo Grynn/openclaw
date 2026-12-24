@@ -531,21 +531,16 @@ describe("runEmbeddedAgentViaCliBackendIfEligible execution", () => {
 
   it.each([
     ["ends on a native reply", "native-reply", true, true],
+    ["got a result before the last turn", "native-reply", true, true, "before"],
+    ["got a result during the last turn", "native-reply", true, true, "during"],
     ["ends on a reply of another native session", "native-reply", false, true],
     ["ends on a user message", undefined, false, true],
     ["ends on a native reply whose session file is gone", "native-reply", true, false],
   ] as const)(
     "forks the source's native CLI session when the conversation %s",
-    async (_label, finalReply, sameNativeSession, nativeFileExists) => {
+    async (_label, finalReply, sameNativeSession, nativeFileExists, result?) => {
       claudeCliSessionTranscriptHasContent.mockResolvedValue(nativeFileExists);
-      readSessionEntryReadOnlyInWorker.mockResolvedValue({
-        sessionId: "source-session",
-        updatedAt: 1,
-        spawnedCwd: "/tmp/recall/source-cwd",
-        cliSessionBindings: {
-          "claude-cli": { sessionId: "native-source", resumeCheckpointId: "later-reply" },
-        },
-      });
+      const sessionManager = SessionManager.inMemory("/tmp/recall/workspace");
       resolveRuntimeCliBackends.mockReturnValue([
         {
           id: "claude-cli",
@@ -554,8 +549,26 @@ describe("runEmbeddedAgentViaCliBackendIfEligible execution", () => {
           config: { command: "claude", forkArg: "--fork-session", resumeAtArg: "--resume-at" },
         },
       ]);
-      const sessionManager = SessionManager.inMemory("/tmp/recall/workspace");
-      sessionManager.appendMessage(makeAgentUserMessage({ content: "remember PELICAN" }));
+      const appendResult = () =>
+        sessionManager.appendMessage(
+          Object.assign(
+            makeAgentAssistantMessage({
+              provider: "openclaw",
+              model: "automation-result",
+              content: [{ type: "text", text: "Job done" }],
+            }),
+            { excludeFromContext: true, openclawModelPlacement: "pending" },
+          ),
+        );
+      if (result === "before") {
+        appendResult();
+      }
+      const userEntryId = sessionManager.appendMessage(
+        makeAgentUserMessage({ content: "remember PELICAN" }),
+      );
+      if (result === "during") {
+        appendResult();
+      }
       if (finalReply) {
         sessionManager.appendMessage(
           Object.assign(
@@ -573,6 +586,23 @@ describe("runEmbeddedAgentViaCliBackendIfEligible execution", () => {
           ),
         );
       }
+      readSessionEntryReadOnlyInWorker.mockResolvedValue({
+        sessionId: "source-session",
+        updatedAt: 1,
+        spawnedCwd: "/tmp/recall/source-cwd",
+        cliSessionBindings: {
+          "claude-cli": {
+            sessionId: "native-source",
+            resumeCheckpointId: "later-reply",
+            transcriptCursor: {
+              localSessionId: "source-session",
+              entryId: null,
+              runId: "last-turn",
+              userEntryId,
+            },
+          },
+        },
+      });
       await runDispatch({
         sessionFile: undefined,
         sessionManager,
@@ -584,7 +614,7 @@ describe("runEmbeddedAgentViaCliBackendIfEligible execution", () => {
       });
       const cliParams = runCliAgent.mock.calls[0]?.[0] as RunCliAgentParams;
       expect(cliParams.requesterModel).toEqual({ provider: "anthropic", model: "claude-opus-4-8" });
-      if (!sameNativeSession || !nativeFileExists) {
+      if (!sameNativeSession || !nativeFileExists || result === "during") {
         expect(cliParams.controlOperation).toBeUndefined();
         expect(cliParams.cliSessionId).toBeUndefined();
         expect(cliParams.cliToolAvailability).toEqual({ native: [], openClaw: ["read"] });
