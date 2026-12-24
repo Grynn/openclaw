@@ -37,9 +37,11 @@ import type { CodexAttemptContext } from "./run-attempt-context.js";
 import { estimateCodexAppServerProjectedTurnTokens } from "./run-attempt-lifecycle.js";
 import {
   hasCodexContinuity,
+  readRowKey,
   resolveCodexPromptContinuity,
   selectFreshHistory,
   selectCodexStaleBindingDelta,
+  selectLateCodexRows,
 } from "./run-attempt-prompt-continuity.js";
 import {
   bindCodexFrozenPrompt,
@@ -224,17 +226,28 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
   };
   const applyContinuityProjection = async (
     messages = selectFreshHistory(projectCodexModelHistory(historyState.messages, admittedMessage)),
+    late: AgentMessage[] = [],
   ) => {
     const projection = await projectContextEngineAssemblyForCodex({
       assembledMessages: projectCodexModelHistory(
-        [...(switchHistory(messages) ?? messages), ...(params.continuation?.messages ?? [])],
+        [
+          ...late,
+          ...(switchHistory(messages) ?? messages),
+          ...(params.continuation?.messages ?? []),
+        ],
         admittedMessage,
       ),
       sourceReplyHistory: [...historyState.messages, ...(params.continuation?.messages ?? [])],
       prompt: params.prompt,
       maxRenderedContextChars: codexContinuityProjectionMaxChars,
       toolPayloadMode: preserveToolPayloads ? "preserve" : "elide",
-      prepareFileContext,
+      prepareFileContext: (message, maxChars) =>
+        prepareFileContext(message, maxChars).catch((error: unknown) => {
+          if (late.includes(message)) {
+            return { images: [] };
+          }
+          throw error;
+        }),
       currentUserTurnIdempotencyKey,
       currentUserMessage: admittedMessage,
       imageHistory,
@@ -340,6 +353,14 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
                   { toolResults: true },
                 )
             : undefined,
+        lateHistory: (messages) =>
+          decisionStartupBinding && selectLateCodexRows(messages, decisionStartupBinding),
+        recordSeed: (seed) => {
+          const key = readRowKey(seed.findLast(({ role }) => role === "user"));
+          if (!historyState.messages.some((message) => readRowKey(message) === key)) {
+            promptState.seededRowKey = key;
+          }
+        },
         baseDeveloperInstructions,
         assertCurrent: assertProjectionCurrent,
       });
@@ -558,15 +579,15 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
   const applyResumeStaleBindingContinuityProjection = async (
     binding: NonNullable<typeof mutable.startupBinding>,
   ) => {
-    const newerVisibleMessages = selectCodexStaleBindingDelta(
-      projectCodexModelHistory(historyState.messages, admittedMessage),
-      binding,
-      { toolResults: preserveToolPayloads },
-    );
-    if (newerVisibleMessages.length === 0) {
+    const history = projectCodexModelHistory(historyState.messages, admittedMessage);
+    const newerVisibleMessages = selectCodexStaleBindingDelta(history, binding, {
+      toolResults: preserveToolPayloads,
+    });
+    const late = selectLateCodexRows(history, binding);
+    if (newerVisibleMessages.length + late.length === 0) {
       return false;
     }
-    await applyContinuityProjection(newerVisibleMessages);
+    await applyContinuityProjection(newerVisibleMessages, late);
     return true;
   };
   let staleBindingContinuityForcedFreshStart = false;

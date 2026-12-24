@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import type {
-  AgentMessage,
-  ContextEngineProjection,
+import {
+  type AgentMessage,
+  type ContextEngineProjection,
+  embeddedAgentLog,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
 import type { ContextHandoffRecord } from "openclaw/plugin-sdk/agent-harness-session-runtime";
 import {
@@ -23,6 +24,11 @@ import {
 } from "./context-engine-projection.js";
 import { joinPresentSections } from "./developer-instruction-sections.js";
 import type { CodexAttemptContext } from "./run-attempt-context.js";
+import {
+  isCodexToolWork,
+  MIN_SHORTENED_ROW_CHARS,
+  shortenCodexRows,
+} from "./run-attempt-prompt-continuity.js";
 import {
   hashCodexAppServerBindingFingerprint,
   type CodexAppServerBindingIdentity,
@@ -93,8 +99,10 @@ export async function prepareCodexContextEngineHistory(params: {
   ) => { messages: AgentMessage[]; maxBytes: number; record?: ContextHandoffRecord } | undefined;
   /** Records the switch view the delivered history carries; undefined when it carries none. */
   recordSwitch?: (record: ContextHandoffRecord | undefined) => void;
+  recordSeed?: (messages: AgentMessage[]) => void;
   /** Rows recorded outside the reused native thread since its last covered turn. */
   missedHistory?: (messages: AgentMessage[]) => AgentMessage[] | undefined;
+  lateHistory?: (messages: AgentMessage[]) => AgentMessage[] | undefined;
   baseDeveloperInstructions: string;
   assertCurrent: () => void;
 }) {
@@ -186,43 +194,73 @@ export async function prepareCodexContextEngineHistory(params: {
       ? async (assertSeedCurrent: () => void) => {
           params.recordSwitch?.(undefined);
           const switched = await buildSwitchSeed(messages);
-          const items =
-            switched ??
-            (await buildSeed(
-              projectCodexModelHistory(
+          const seed = switched
+            ? []
+            : projectCodexModelHistory(
                 await prepareSeed({
                   assertCurrent: assertSeedCurrent,
                   signal: params.runtimeParams.abortSignal,
                   tokenBudget: params.historyTokenBudget,
                 }),
                 projectionParams.currentUserMessage,
-              ).filter(includeMessage),
-            ));
+              ).filter(includeMessage);
+          const items = switched ?? (await buildSeed(seed));
           assertSeedCurrent();
+          params.recordSeed?.(seed);
           return items;
         }
       : await buildSeed(messages);
   // A reused thread under the host seed gets the rows it missed: whole or as a switch view, with
-  // attachments when they fit and as text otherwise. Rows that fit in no form fail the turn
-  // before its coverage advances.
+  // attachments when they fit and as text otherwise, shortened if needed. Tool work that fits in no
+  // form fails the turn before its coverage advances. Late rows only use the room that is left.
   params.recordSwitch?.(undefined);
-  const missed =
-    configured && prepareSeed && !params.hasContinuation
-      ? params.missedHistory?.(messages)
-      : undefined;
-  const historyDeltaItems = missed?.length
+  const reused = configured && prepareSeed && !params.hasContinuation;
+  const missed = (reused && params.missedHistory?.(messages)) || [];
+  const late = (reused && params.lateHistory?.(messages)) || [];
+  const attemptSeed = (...args: Parameters<typeof buildSeed>) =>
+    buildSeed(...args).catch((error: unknown) => {
+      if (error instanceof CodexContextAttachmentError) {
+        return undefined;
+      }
+      throw error;
+    });
+  const buildShortenedSeed = async (rows: AgentMessage[], tokenBudget: number) => {
+    let items = await attemptSeed(rows, { tokenBudget, attachments: false });
+    for (let chars = tokenBudget * 4; !items && chars >= MIN_SHORTENED_ROW_CHARS; chars /= 2) {
+      const shortened = shortenCodexRows(rows, chars);
+      items = await attemptSeed(shortened, { tokenBudget, attachments: false });
+    }
+    if (items || rows.some(isCodexToolWork)) {
+      return items;
+    }
+    embeddedAgentLog.warn("codex app-server left out chat messages that do not fit", {
+      sessionId: params.runtimeParams.sessionId,
+      messages: rows.length,
+    });
+    const content = `${rows.length} additional ${rows.length === 1 ? "message was" : "messages were"} left out and can be read in the session history.`;
+    const notice: AgentMessage = { role: "user", content, timestamp: 0 };
+    return (await attemptSeed([notice], { tokenBudget, attachments: false })) ?? [];
+  };
+  const historyBudget = params.historyTokenBudget ?? 0;
+  const missedItems = missed.length
     ? ((await buildSwitchSeed(missed)) ??
-      (await buildSeed(missed).catch((error: unknown) => {
-        if (error instanceof CodexContextAttachmentError) {
-          return undefined;
-        }
-        throw error;
-      })) ??
+      (await attemptSeed(missed)) ??
       (await buildSwitchSeed(missed, false)) ??
+      (await buildShortenedSeed(missed, historyBudget)) ??
       (await buildSeed(missed, { attachments: false })))
-    : configured && selection?.prefixLength !== undefined && !projectionDecision.project
-      ? await buildSeed(messages.slice(selection.prefixLength))
-      : undefined;
+    : [];
+  const lateBudget = historyBudget - Math.ceil(JSON.stringify(missedItems).length / 4);
+  const lateItems = late.length
+    ? ((await attemptSeed(late, { tokenBudget: lateBudget })) ??
+      (await buildShortenedSeed(late, lateBudget)) ??
+      [])
+    : [];
+  const historyDeltaItems =
+    missed.length + late.length
+      ? [...lateItems, ...missedItems]
+      : configured && selection?.prefixLength !== undefined && !projectionDecision.project
+        ? await buildSeed(messages.slice(selection.prefixLength))
+        : undefined;
   assertCurrent();
   return {
     projection,
@@ -312,7 +350,11 @@ export async function injectCodexHistoryDelta(
     );
     const committed = await params.bindingStore.mutate(
       bindingIdentity,
-      { kind: "patch", threadId: thread.threadId, patch: { contextEngine: acknowledged } },
+      {
+        kind: "patch",
+        threadId: thread.threadId,
+        patch: { contextEngine: acknowledged, lateRows: undefined },
+      },
       assert,
       authority,
     );

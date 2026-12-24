@@ -464,6 +464,7 @@ export async function resumeThread(
                   reasoningEffort: response.reasoningEffort,
                   modelProvider,
                   historyCoveredThrough: new Date().toISOString(),
+                  lateRows: undefined,
                 },
               },
               composeSessionEntryCommitGuards([assertCurrent, source, ctx.nativePolicySource]),

@@ -65,6 +65,9 @@ const readOnlyToolsSchema = z
       .strict(),
   )
   .optional();
+const lateRowsSchema = z
+  .object({ threadId: z.string().trim().min(1), after: z.string().trim().min(1) })
+  .strict();
 const destructiveApprovalModeSchema = z.enum(["allow", "deny", "auto", "ask"]).optional();
 const accountAppPolicyEntrySchema = z
   .object({
@@ -172,6 +175,7 @@ const threadBindingSchema = z
     conversationIncognito: z.literal(true).optional(),
     conversationSourceTransferComplete: z.literal(true).optional().catch(undefined),
     historyCoveredThrough: optionalTimestampSchema,
+    lateRows: lateRowsSchema.optional().catch(undefined),
     continuityCalibration: z
       .object({
         promptChars: z.number().int().positive(),

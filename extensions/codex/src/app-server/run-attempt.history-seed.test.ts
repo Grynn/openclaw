@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-core";
 import type { EmbeddedRunAttemptParamsV2 as EmbeddedRunAttemptParams } from "openclaw/plugin-sdk/agent-harness";
+import { embeddedAgentLog } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { openFileBackedSessionManagerForTest } from "openclaw/plugin-sdk/agent-runtime-test-contracts";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import { initializeGlobalHookRunner } from "openclaw/plugin-sdk/hook-runtime";
@@ -9,6 +10,8 @@ import { createMockPluginRegistry } from "openclaw/plugin-sdk/plugin-test-runtim
 import { expect, it, vi } from "vitest";
 import { readAttemptTerminal } from "./attempt-terminal.test-helper.js";
 import { buildCodexSelectedHistoryItems } from "./context-engine-history-items.js";
+import { prepareCodexContextEngineHistory } from "./context-engine-history.js";
+import { CodexContextAttachmentError } from "./context-engine-projection.js";
 import { isJsonObject, type JsonValue } from "./protocol.js";
 import {
   assistantMessage,
@@ -513,6 +516,10 @@ it.each(["thread_bootstrap", "per_turn"] as const)(
   },
 );
 
+function keyedRow(text: string, timestamp: number) {
+  return { ...userMessage(text, timestamp), idempotencyKey: `${text}:user` };
+}
+
 function hostSeedParams() {
   const { params } = seedParams();
   delete params.contextEngine;
@@ -553,18 +560,112 @@ it("delivers turns another model answered to a reused host-seeded thread", async
   expect(delivered.split("OFF_THREAD_ANSWER")).toHaveLength(2);
 });
 
-it("fails a resume whose missed turns fit in no form instead of dropping them", async () => {
+it("fails a resume whose missed tool work fits in no form instead of dropping it", async () => {
   const { params, transcript, previous } = hostSeedParams();
   const harness = selectedHarness();
   await runTurn(params, harness, "codex-first");
   const later = Date.now() + 60_000;
   await transcript.appendMessageAsync(userMessage("OFF_THREAD_QUESTION", later));
-  await transcript.appendMessageAsync(previous(`LONG_ANSWER ${"a".repeat(40_000)}`, later + 1));
+  await transcript.appendMessageAsync({
+    ...previous("", later + 1),
+    content: [{ type: "toolCall", id: "missed-call", name: "read", arguments: {} }],
+    stopReason: "toolUse",
+  });
+  await transcript.appendMessageAsync({
+    role: "toolResult",
+    toolCallId: "missed-call",
+    toolName: "read",
+    content: [{ type: "text", text: "a".repeat(40_000) }],
+    isError: false,
+    timestamp: later + 2,
+  });
   params.contextTokenBudget = 2_000;
   await expect(runTurn(params, harness, "codex-resume")).rejects.toThrow(
     "exceed their rendered allowance",
   );
 });
+
+it("answers the prompt when missed messages fit in no form", async () => {
+  const { params, transcript } = hostSeedParams();
+  await transcript.appendMessageAsync(keyedRow("BEFORE", 1));
+  const harness = selectedHarness();
+  await runTurn(params, harness, "codex-first");
+  await transcript.appendMessageAsync(keyedRow("LATE", 2));
+  await transcript.appendMessageAsync(keyedRow("NEWER", Date.now() + 60_000));
+  params.contextTokenBudget = 2_000;
+  const warn = vi.spyOn(embeddedAgentLog, "warn");
+  const resumed = await runTurn(params, harness, "codex-resume");
+  expect(resumed.some(({ method }) => method === "turn/start")).toBe(true);
+  expect(selectedItems(resumed)).toEqual([]);
+  expect(warn).toHaveBeenCalledWith(
+    "codex app-server left out chat messages that do not fit",
+    expect.objectContaining({ messages: 1 }),
+  );
+});
+
+it.each([
+  ["keeps a whole caption when its image does not fit", 45, "c".repeat(60), "c".repeat(60)],
+  ["names a message that fits in no form", 45, "x".repeat(1_000), "1 additional message was left"],
+  ["adds nothing when even the notice does not fit", 1, "x".repeat(1_000), undefined],
+] as const)("%s", async (_case, historyTokenBudget, text, expected) => {
+  const { params } = hostSeedParams();
+  const { promptState } = await prepareCodexContextEngineHistory({
+    assembled: { messages: [] },
+    runtimeParams: params,
+    startupBinding: undefined,
+    toolSpecs: [],
+    hasContinuation: false,
+    continuationMessages: undefined,
+    preserveToolPayload: true,
+    projectionParams: {
+      prompt: params.prompt,
+      prepareFileContext: async () => {
+        throw new CodexContextAttachmentError("Synthetic oversized image");
+      },
+    },
+    historyTokenBudget,
+    missedHistory: () => [userMessage(text, 3)],
+    lateHistory: () => [userMessage("y".repeat(1_000), 2)],
+    baseDeveloperInstructions: "",
+    assertCurrent: () => {},
+  });
+  expect(promptState.historyDeltaItems).toHaveLength(expected ? 1 : 0);
+  expect(JSON.stringify(promptState.historyDeltaItems)).toContain(expected ?? "[]");
+});
+
+it.each([
+  { problem: "too large", nativeHistory: true },
+  { problem: "too large", nativeHistory: false },
+  { problem: "unreadable", nativeHistory: true },
+  { problem: "unreadable", nativeHistory: false },
+])(
+  "sends a late message as text when its attachment is $problem (native history: $nativeHistory)",
+  async ({ problem, nativeHistory }) => {
+    const { params, transcript, prepareBoundedSeed } = hostSeedParams();
+    params.hostCapabilities = {
+      ...params.hostCapabilities,
+      prepareBoundedSeed: nativeHistory ? prepareBoundedSeed : undefined,
+      prepareContextMedia: async ({ message }) => {
+        if (!JSON.stringify(message).includes("LATE")) {
+          return { images: [] };
+        }
+        if (problem === "unreadable") {
+          throw new Error("Synthetic unreadable attachment");
+        }
+        return {
+          images: [{ type: "image" as const, mimeType: "image/png", data: "A".repeat(8_000_000) }],
+        };
+      },
+    };
+    await transcript.appendMessageAsync(keyedRow("BEFORE", 1));
+    const harness = selectedHarness();
+    await runTurn(params, harness, "codex-first");
+    await transcript.appendMessageAsync(keyedRow("LATE", 2));
+    const requests = JSON.stringify(await runTurn(params, harness, "codex-next"));
+    expect(requests.split("LATE")).toHaveLength(2);
+    expect(requests).not.toContain("AAAAAAAA");
+  },
+);
 
 it("delivers a missed tool result with its call to a reused host-seeded thread", async () => {
   const { params, transcript, previous } = hostSeedParams();

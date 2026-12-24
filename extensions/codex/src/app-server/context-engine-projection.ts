@@ -604,7 +604,7 @@ function normalizeRenderedContextMaxChars(value: unknown): number {
   return Math.min(MAX_RENDERED_CONTEXT_CHARS, Math.max(1, Math.floor(value)));
 }
 
-function truncateText(text: string, maxChars: number): string {
+export function truncateText(text: string, maxChars: number): string {
   if (text.length <= maxChars) {
     return text;
   }
@@ -634,6 +634,10 @@ function truncateCurrentRequest(
     retainedStart: text.length - tail.length,
     prefixLength: head.length + marker.length,
   };
+}
+
+export function isOlderContextTruncated(promptText: string): boolean {
+  return /\[truncated \d+ chars from older context\]/u.test(promptText);
 }
 
 function truncateOlderContext(

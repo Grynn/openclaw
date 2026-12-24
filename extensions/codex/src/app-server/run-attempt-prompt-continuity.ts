@@ -1,7 +1,12 @@
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-core";
 import { isSilentReplyText } from "openclaw/plugin-sdk/reply-runtime";
 import { asOptionalRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
-import { isCodexDurableCustomMessage } from "./context-engine-projection.js";
+import {
+  isCodexDurableCustomMessage,
+  renderMessageBody,
+  truncateText,
+} from "./context-engine-projection.js";
+import type { CodexAppServerThreadBinding } from "./session-binding.js";
 import { readMirrorIdentity } from "./upstream-prompt-provenance.js";
 
 export function resolveCodexPromptContinuity(params: {
@@ -97,6 +102,60 @@ function compactSilentExecSuccess(
     ...notice,
     content: `Silent exec #${number} (${match[1]})${output}`,
   };
+}
+
+const MAX_LATE_ROWS_CHARS = 32_000;
+export const MIN_SHORTENED_ROW_CHARS = 200;
+
+export function readRowKey(message: AgentMessage | undefined) {
+  return message && "idempotencyKey" in message && typeof message.idempotencyKey === "string"
+    ? message.idempotencyKey
+    : undefined;
+}
+
+export function isCodexToolWork(row: AgentMessage) {
+  return (
+    row.role === "toolResult" ||
+    (row.role === "assistant" && row.content.some(({ type }) => type === "toolCall"))
+  );
+}
+
+export function shortenCodexRows(rows: AgentMessage[], maxChars: number): AgentMessage[] {
+  return rows.map((row) => {
+    if (isCodexToolWork(row) || (row.role !== "user" && row.role !== "assistant")) {
+      return row;
+    }
+    const text = renderMessageBody(row, { maxTextPartChars: Infinity, toolPayloadMode: "elide" });
+    return text.length > maxChars
+      ? { ...row, content: [{ type: "text", text: truncateText(text, maxChars) }] }
+      : row;
+  });
+}
+
+/** Messages people saved while the last successful native turn ran; its end time hides them. */
+export function selectLateCodexRows(
+  messages: readonly AgentMessage[],
+  binding: Pick<CodexAppServerThreadBinding, "threadId" | "historyCoveredThrough" | "lateRows">,
+): AgentMessage[] {
+  const { lateRows } = binding;
+  const cutoff = Date.parse(binding.historyCoveredThrough ?? "");
+  if (lateRows?.threadId !== binding.threadId || !Number.isFinite(cutoff)) {
+    return [];
+  }
+  const start = messages.findIndex((message) => readRowKey(message) === lateRows.after) + 1;
+  const rows = messages
+    .slice(start)
+    .filter(
+      (message) =>
+        message.role === "user" &&
+        message.timestamp <= cutoff &&
+        !readMirrorIdentity(message) &&
+        !asOptionalRecord(Reflect.get(message, "__openclaw"))?.steerTargetRunId,
+    );
+  return shortenCodexRows(
+    rows,
+    Math.max(MIN_SHORTENED_ROW_CHARS, Math.floor(MAX_LATE_ROWS_CHARS / rows.length)),
+  );
 }
 
 export function selectCodexStaleBindingDelta(

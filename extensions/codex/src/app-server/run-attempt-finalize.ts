@@ -580,6 +580,11 @@ export async function finalizeCodexAttempt(
                   : 0,
             })
           : undefined;
+        const { seededRowKey, lastHistoryRowKey } = context.promptState;
+        const recorder = params.userTurnTranscriptRecorder;
+        const after =
+          seededRowKey ??
+          (recorder ? recorder.getAdmissionReceipt()?.idempotencyKey : lastHistoryRowKey);
         await bindingStore.mutate(
           bindingIdentity,
           {
@@ -588,6 +593,7 @@ export async function finalizeCodexAttempt(
             clientId: resourceState.thread.clientId,
             patch: {
               historyCoveredThrough: new Date().toISOString(),
+              lateRows: after ? { threadId: resourceState.thread.threadId, after } : undefined,
               ...(continuityCalibration ? { continuityCalibration } : {}),
             },
           },

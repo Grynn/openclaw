@@ -2,23 +2,35 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { SessionManager } from "openclaw/plugin-sdk/agent-sessions";
 import { initializeGlobalHookRunner } from "openclaw/plugin-sdk/hook-runtime";
-import { createMockPluginRegistry } from "openclaw/plugin-sdk/plugin-test-runtime";
-import { describe, expect, it, vi } from "vitest";
+import {
+  createMockPluginRegistry,
+  loadUserTurnTranscriptRecorderFactoryForTest,
+} from "openclaw/plugin-sdk/plugin-test-runtime";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { readMirroredSessionHistoryMessages } from "./attempt-context.js";
 import { requestParams } from "./run-attempt-continuity.test-support.js";
 import {
   assistantMessage,
+  bindProductionHarnessHostCapabilitiesForTest,
   createParams,
   createStartedThreadHarness,
   mockCall,
   runCodexAppServerAttempt,
   setupRunAttemptTestHooks,
   tempDir,
+  threadStartResult,
+  turnStartResult,
   userMessage,
 } from "./run-attempt-test-harness.js";
 import { requireRecord } from "./run-attempt.context-engine.test-support.js";
-import { writeCodexAppServerBinding } from "./session-binding.test-helpers.js";
-import { attachSqliteSessionTarget } from "./sqlite-session.test-helpers.js";
+import {
+  readCodexAppServerBinding,
+  writeCodexAppServerBinding,
+} from "./session-binding.test-helpers.js";
+import {
+  appendSqliteHistoryMessage,
+  attachSqliteSessionTarget,
+} from "./sqlite-session.test-helpers.js";
 
 setupRunAttemptTestHooks();
 
@@ -362,5 +374,278 @@ describe("Codex bounded assistant continuity", () => {
       prompt: expectedInput,
       historyMessages: [],
     });
+  });
+
+  describe.each(["turn input", "native history"] as const)("shared chat through %s", (route) => {
+    const threadId = "thread-1";
+
+    async function createSharedChat() {
+      const params = createParams(
+        path.join(tempDir, "shared-chat.jsonl"),
+        path.join(tempDir, "shared-chat-workspace"),
+      );
+      if (route === "native history") {
+        params.config = {
+          ...params.config,
+          agents: { defaults: { compaction: { maxActiveTranscriptBytes: "2mb" } } },
+        };
+      }
+      await attachSqliteSessionTarget(
+        params,
+        path.join(tempDir, "shared-chat.sqlite"),
+        params.sessionId,
+      );
+      const createRecorder = await loadUserTurnTranscriptRecorderFactoryForTest();
+      const accepted: string[] = [];
+      const hooks: { before?: (method: string) => Promise<void> | void } = {};
+      let turns = 0;
+      let threads = 0;
+      const harness = createStartedThreadHarness(
+        async (method) =>
+          method === "thread/start"
+            ? threadStartResult(`thread-${++threads}`)
+            : method === "thread/resume"
+              ? threadStartResult(threadId)
+              : method === "turn/start"
+                ? turnStartResult(`turn-${++turns}`)
+                : undefined,
+        { persistedThreads: [threadId] },
+      );
+      const dispatch = harness.request.getMockImplementation()!;
+      harness.request.mockImplementation(async (method, request, options) => {
+        await hooks.before?.(method);
+        const result = await dispatch(method, request, options);
+        if (method === "thread/inject_items" || method === "turn/start") {
+          accepted.push(JSON.stringify(request));
+        }
+        return result;
+      });
+      const row = (text: string, metadata?: Record<string, unknown>, timestamp = Date.now()) => {
+        const message = {
+          ...userMessage(text, timestamp),
+          idempotencyKey: `${text.slice(0, 40)}:user`,
+          ...(metadata ? { __openclaw: metadata } : {}),
+        };
+        return appendSqliteHistoryMessage(params, message);
+      };
+      const createPrompt = async (name: string, timestamp = Date.now()) => {
+        const recorder = createRecorder({
+          input: {
+            text: `${name} request`,
+            idempotencyKey: `${name}:user`,
+            timestamp,
+          },
+          target: {
+            agentId: "main",
+            sessionId: params.sessionId,
+            sessionKey: params.sessionKey!,
+            storePath: params.sessionTarget!.storePath!,
+            sessionEntry: undefined,
+          },
+        });
+        await recorder.persistApproved();
+        return recorder;
+      };
+      const start = async (
+        name: string,
+        recorder?: Awaited<ReturnType<typeof createPrompt>> | null,
+      ) => {
+        params.runId = name;
+        params.prompt = `${name} request`;
+        params.userTurnTranscriptRecorder =
+          recorder === null ? undefined : (recorder ?? (await createPrompt(name)));
+        const closeHost = await bindProductionHarnessHostCapabilitiesForTest(params);
+        onTestFinished(closeHost);
+        const run = runCodexAppServerAttempt(params);
+        const settle = async (status: "completed" | "interrupted" | "failed") => {
+          await harness.notify({
+            method: "turn/completed",
+            params: {
+              threadId: `thread-${Math.max(threads, 1)}`,
+              turn: { id: `turn-${turns}`, status, items: [] },
+            },
+          });
+          await run;
+          closeHost();
+        };
+        return {
+          run,
+          stop: () => settle("interrupted"),
+          fail: () => settle("failed"),
+          finish: () => settle("completed"),
+          closeHost,
+        };
+      };
+      const turn = async (name: string, during?: () => Promise<unknown>) => {
+        const active = await start(name);
+        await active.run.waitForTurnAccepted();
+        await during?.();
+        return active;
+      };
+      const copies = (text: string) => accepted.join("\n").split(text).length - 1;
+      return { params, harness, hooks, row, createPrompt, start, turn, copies };
+    }
+
+    it("sends a row saved during a turn once and never repeats a steered row", async () => {
+      const chat = await createSharedChat();
+      const first = await chat.turn("first", async () => {
+        await chat.row("LATE");
+        await chat.row("STEERED", { steerTargetRunId: "first" });
+      });
+      await first.finish();
+      await (await chat.turn("second")).finish();
+      expect(chat.copies("LATE")).toBe(1);
+      await (await chat.turn("third")).finish();
+      expect(chat.copies("LATE")).toBe(1);
+      expect(chat.copies("STEERED")).toBe(0);
+    });
+
+    it("does not repeat rows a stopped turn already gave to Codex", async () => {
+      const chat = await createSharedChat();
+      await (await chat.turn("first", () => chat.row("LATE"))).finish();
+      const second = await chat.turn("second", async () => {
+        await chat.row("STEERED", { steerTargetRunId: "second" });
+        await chat.row("NEWER");
+      });
+      await second.stop();
+      await (await chat.turn("third")).finish();
+      expect(chat.copies("LATE")).toBe(1);
+      expect(chat.copies("NEWER")).toBe(1);
+    });
+
+    it("does not repeat rows when the same prompt is retried", async () => {
+      const chat = await createSharedChat();
+      await (await chat.turn("first", () => chat.row("LATE"))).finish();
+      const prompt = await chat.createPrompt("second");
+      const failed = await chat.start("second", prompt);
+      await failed.run.waitForTurnAccepted();
+      await chat.row("NEWER");
+      await failed.fail();
+      const retried = await chat.start("second", prompt);
+      await retried.run.waitForTurnAccepted();
+      await retried.finish();
+      expect(chat.copies("LATE")).toBe(1);
+      expect(chat.copies("NEWER")).toBe(0);
+      await (await chat.turn("third")).finish();
+      expect(chat.copies("LATE")).toBe(1);
+      expect(chat.copies("NEWER")).toBe(1);
+    });
+
+    it("sends rows again only if Codex refused the turn that carried them", async () => {
+      const chat = await createSharedChat();
+      await (await chat.turn("first", () => chat.row("LATE"))).finish();
+      chat.hooks.before = (method) => {
+        if (method === "turn/start") {
+          throw new Error("Synthetic turn refusal");
+        }
+      };
+      const refused = await chat.start("second");
+      await refused.run.catch(() => undefined);
+      refused.closeHost();
+      expect(chat.copies("LATE")).toBe(route === "native history" ? 1 : 0);
+      chat.hooks.before = undefined;
+      await (await chat.turn("third")).finish();
+      expect(chat.copies("LATE")).toBe(1);
+      expect(chat.copies("second request")).toBe(1);
+    });
+
+    it("shortens a message saved during a turn that is too large for the next one", async () => {
+      const chat = await createSharedChat();
+      await (await chat.turn("first", () => chat.row(`HUGE ${"x".repeat(3_000_000)}`))).finish();
+      for (const next of ["second", "third"]) {
+        await (await chat.turn(next)).finish();
+        expect(chat.copies("HUGE")).toBe(1);
+        expect(chat.copies("[truncated ")).toBe(1);
+      }
+    });
+
+    if (route !== "native history") {
+      it("offers a late row again when a stopped turn had no room for it", async () => {
+        const chat = await createSharedChat();
+        await (await chat.turn("first", () => chat.row("LATE"))).finish();
+        const later = Date.now() + 60_000;
+        for (let part = 0; part < 60; part++) {
+          await chat.row(`${part} ${"n".repeat(50_000)}`, undefined, later);
+        }
+        await (await chat.turn("second")).stop();
+        expect(chat.copies("LATE")).toBe(0);
+        const binding = await readCodexAppServerBinding(chat.params.sessionFile);
+        expect(binding?.lateRows).toBeDefined();
+      });
+    }
+
+    it("does not repeat the prompt of a stopped turn that waited behind another turn", async () => {
+      const chat = await createSharedChat();
+      await (await chat.turn("first")).finish();
+      const queued = await chat.start("queued", await chat.createPrompt("queued", 100));
+      await queued.run.waitForTurnAccepted();
+      await queued.stop();
+      await (await chat.turn("third")).finish();
+      expect(chat.copies("queued request")).toBe(1);
+    });
+
+    it("sends a late row after its turn's prompt has left the bounded history", async () => {
+      const chat = await createSharedChat();
+      const first = await chat.turn("first", async () => {
+        await chat.row("LATE");
+        for (const part of [1, 2, 3]) {
+          const message = {
+            ...assistantMessage("x".repeat(6 * 1024 * 1024), 100),
+            idempotencyKey: `codex-app-server:${threadId}:long-${part}`,
+          };
+          await appendSqliteHistoryMessage(chat.params, message);
+        }
+      });
+      await first.finish();
+      const history = await readMirroredSessionHistoryMessages(chat.params);
+      expect(JSON.stringify(history)).not.toContain("first request");
+      await (await chat.turn("second")).finish();
+      expect(chat.copies("LATE")).toBe(1);
+      await (await chat.turn("third")).finish();
+      expect(chat.copies("LATE")).toBe(1);
+    });
+
+    it("sends a row saved during a turn that has no chat row of its own", async () => {
+      const chat = await createSharedChat();
+      await (await chat.turn("first")).finish();
+      const scheduled = await chat.start("scheduled", null);
+      await scheduled.run.waitForTurnAccepted();
+      await chat.row("LATE");
+      await scheduled.finish();
+      await (await chat.turn("second")).finish();
+      await (await chat.turn("third")).finish();
+      expect(chat.copies("LATE")).toBe(1);
+      expect(chat.copies("scheduled request")).toBe(1);
+    });
+
+    if (route === "native history") {
+      it("does not repeat a row that was saved before a new thread read its history", async () => {
+        const chat = await createSharedChat();
+        chat.hooks.before = async (method) => {
+          if (method === "thread/start") {
+            await chat.row("EARLY");
+          }
+        };
+        await (await chat.turn("first")).finish();
+        chat.hooks.before = undefined;
+        expect(chat.copies("EARLY")).toBe(1);
+        await (await chat.turn("second")).finish();
+        expect(chat.copies("EARLY")).toBe(1);
+      });
+
+      it("shortens large messages saved between turns so that every prompt is answered", async () => {
+        const chat = await createSharedChat();
+        await (await chat.turn("first")).finish();
+        for (const name of ["OLDEST", "MIDDLE", "NEWEST"]) {
+          await chat.row(`${name} ${"x".repeat(400_000)}`);
+        }
+        for (const next of ["second", "third"]) {
+          await (await chat.turn(next)).finish();
+          expect(["OLDEST", "MIDDLE", "NEWEST"].map((name) => chat.copies(name))).toEqual([
+            1, 1, 1,
+          ]);
+        }
+      });
+    }
   });
 });

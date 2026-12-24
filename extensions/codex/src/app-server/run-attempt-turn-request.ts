@@ -32,6 +32,7 @@ import { recordCodexTurnForkSettings } from "./client-fork-settings.js";
 import { prepareCodexWorkspaceReferences } from "./client-runtime.js";
 import { isCodexAppServerIndeterminateRequestCancellationError } from "./client.js";
 import { codexNetworkProxyFileSystemMode } from "./config-security.js";
+import { isOlderContextTruncated } from "./context-engine-projection.js";
 import { joinPresentSections } from "./developer-instruction-sections.js";
 import { resolveCodexExplicitSkillInputs } from "./explicit-skill-input.js";
 import { CODEX_INFERENCE_GENERATION_KEY } from "./inference-context.js";
@@ -591,6 +592,26 @@ export async function prepareCodexAttemptTurnRequest(
       );
       acceptedTurnId = startedTurn.turn.id;
       assertAccountCurrent = undefined;
+      if (
+        selectedThread.lateRows &&
+        context.promptState.noEngineContinuityProjectionApplied &&
+        !params.continuation &&
+        !isOlderContextTruncated(upstreamUserText)
+      ) {
+        await connection.bindingStore
+          .mutate(
+            connection.bindingIdentity,
+            { kind: "patch", threadId, patch: { lateRows: undefined } },
+            connection.assertCurrent,
+            connection.authority,
+          )
+          .catch((error: unknown) =>
+            embeddedAgentLog.warn("failed to clear late chat messages Codex received", {
+              threadId,
+              error: formatErrorMessage(error),
+            }),
+          );
+      }
       for (const input of turnStartParams.input) {
         if (input.type === "skill") {
           params.hostCapabilities.recordNativeSkillUse?.({

@@ -24,6 +24,7 @@ import {
 import { joinPresentSections } from "./developer-instruction-sections.js";
 import { isSystemAgentOnlyCodexDynamicToolAllowlist } from "./dynamic-tool-profile.js";
 import type { JsonValue } from "./protocol.js";
+import { readRowKey } from "./run-attempt-prompt-continuity.js";
 import type { CodexAttemptRuntime } from "./run-attempt-runtime.js";
 import type { CodexAttemptTools } from "./run-attempt-tool-setup.js";
 import type { CodexContextEngineThreadBootstrapProjection } from "./thread-context-engine.js";
@@ -252,6 +253,8 @@ export async function prepareCodexAttemptContext(
       | ((assertCurrent: () => void) => Promise<JsonValue[]>)
       | undefined;
     historyDeltaItems: JsonValue[] | undefined;
+    lastHistoryRowKey: string | undefined;
+    seededRowKey: string | undefined;
     noEngineContinuityProjectionApplied: boolean;
   } = {
     promptText: params.prompt,
@@ -260,6 +263,8 @@ export async function prepareCodexAttemptContext(
     contextEngineProjection: undefined,
     historyBootstrapItems: undefined,
     historyDeltaItems: undefined,
+    lastHistoryRowKey: readRowKey(historyState.messages.findLast(({ role }) => role === "user")),
+    seededRowKey: undefined,
     noEngineContinuityProjectionApplied: false,
   };
   const codexContextProjectionMaxChars = resolveCodexContextEngineProjectionMaxChars({
